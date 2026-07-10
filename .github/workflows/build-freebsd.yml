@@ -1,0 +1,141 @@
+name: Build FreeBSD binary
+
+# 自动为 QuantumNous/new-api 交叉编译 FreeBSD/amd64 二进制并发布 release。
+# 前端(default+classic)用 bun 在 Linux runner 上构建，然后 GOOS=freebsd go build 把前端 embed 进单文件。
+# 触发：每 6 小时定时检查上游是否有新 release + 手动触发。
+
+on:
+  schedule:
+    - cron: '15 */6 * * *'      # 每 6 小时（UTC）检查一次上游新版本
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '强制构建指定的上游 tag（留空则用上游最新 release）'
+        required: false
+        default: ''
+
+permissions:
+  contents: write               # 需要写权限来创建 release
+
+env:
+  UPSTREAM: QuantumNous/new-api
+  GOOS_TARGET: freebsd
+  GOARCH_TARGET: amd64
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.decide.outputs.tag }}
+      need_build: ${{ steps.decide.outputs.need_build }}
+    steps:
+      - name: 决定要构建的版本
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          INPUT_TAG="${{ github.event.inputs.tag }}"
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG=$(gh api "repos/${UPSTREAM}/releases/latest" --jq '.tag_name')
+          fi
+          echo "upstream latest tag: $TAG"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+          # 本仓库是否已经发布过这个 tag 的 release？发布过就跳过
+          if gh release view "$TAG" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "already built $TAG -> skip"
+            echo "need_build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "need to build $TAG"
+            echo "need_build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: check
+    if: needs.check.outputs.need_build == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: 拉取上游源码到指定 tag
+        env:
+          TAG: ${{ needs.check.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$TAG" "https://github.com/${UPSTREAM}.git" src
+          echo "$TAG" > src/VERSION
+          echo "checked out $TAG"
+
+      - name: 安装 bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: 构建前端 default
+        working-directory: src
+        run: |
+          set -euo pipefail
+          cd web
+          bun install --frozen-lockfile
+          cd default
+          DISABLE_ESLINT_PLUGIN='true' VITE_REACT_APP_VERSION="$(cat ../../VERSION)" bun run build
+          test -f dist/index.html && echo "default dist OK" || (echo "default dist missing" && exit 1)
+
+      - name: 构建前端 classic
+        working-directory: src
+        run: |
+          set -euo pipefail
+          cd web
+          bun install --filter ./classic --frozen-lockfile
+          cd classic
+          VITE_REACT_APP_VERSION="$(cat ../../VERSION)" bun run build
+          test -f dist/index.html && echo "classic dist OK" || (echo "classic dist missing" && exit 1)
+
+      - name: 安装 Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.1'
+
+      - name: 交叉编译 FreeBSD/amd64 二进制
+        working-directory: src
+        env:
+          CGO_ENABLED: '0'
+          GOEXPERIMENT: greenteagc
+        run: |
+          set -euo pipefail
+          export GOOS="${GOOS_TARGET}" GOARCH="${GOARCH_TARGET}"
+          go mod download
+          go build -trimpath \
+            -ldflags "-s -w -X 'github.com/QuantumNous/new-api/common.Version=$(cat VERSION)'" \
+            -o new-api
+          file new-api
+          ls -la new-api
+
+      - name: 打包 + 校验和
+        working-directory: src
+        env:
+          TAG: ${{ needs.check.outputs.tag }}
+        run: |
+          set -euo pipefail
+          VER="${TAG#v}"                      # 去掉前导 v 用于文件名
+          PKG="new-api_${VER}_freebsd_amd64.tar.gz"
+          tar -czf "../${PKG}" new-api
+          cd ..
+          sha256sum "${PKG}" > checksums.txt
+          echo "PKG=${PKG}" >> "$GITHUB_ENV"
+          ls -la "${PKG}" checksums.txt
+          cat checksums.txt
+
+      - name: 发布 release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.check.outputs.tag }}
+          name: ${{ needs.check.outputs.tag }} (FreeBSD/amd64)
+          body: |
+            自动交叉编译的 FreeBSD/amd64 版本，对应上游 ${{ env.UPSTREAM }} 的 `${{ needs.check.outputs.tag }}`。
+            前端(default+classic)已 embed，单文件运行。由 GitHub Actions 自动构建，请勿手动改动。
+          files: |
+            ${{ env.PKG }}
+            checksums.txt
+          fail_on_unmatched_files: true

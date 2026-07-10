@@ -5,7 +5,7 @@
 set -eu
 
 # ==== 配置（REPO 会在部署时被替换成 你的GitHub用户名/new-api-freebsd）====
-REPO="__REPO__"
+REPO="abcx27/new-api-freebsd"
 APP_DIR="/usr/home/abcx/newapi-src"
 BINARY_NAME="new-api"
 PM2_NAME="new-api"
